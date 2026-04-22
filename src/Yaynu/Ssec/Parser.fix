@@ -1,0 +1,290 @@
+// WHATWG-conformant SSE parser primitives (I/O-free, pure).
+//
+//     import Yaynu.Ssec.Parser;
+//
+// Two public entry points:
+//   - `split_frames : Array U8 -> (Array SseFrame, Array U8)`
+//     Splits a byte buffer into complete SSE frames plus trailing
+//     bytes that didn't yet form a frame. Handles WHATWG line-end
+//     rules (`\n`, `\r\n`, `\r`) and strips a leading UTF-8 BOM once.
+//   - `frame_to_event : SseFrame -> Option SseEvent`
+//     Interprets one complete frame into a dispatched `SseEvent`,
+//     following WHATWG HTML Living Standard §9.2.7 "Interpreting an
+//     event stream". Returns `None` when the frame should not be
+//     dispatched (comment-only, no `data:` line, etc.).
+//
+// The two functions are intentionally independent: the transport-
+// oriented `split_frames` knows nothing about field names; the
+// semantic `frame_to_event` knows nothing about byte buffers or
+// network framing. This keeps each function small enough to test
+// exhaustively and makes the parser reusable outside of HTTP
+// transports.
+module Yaynu.Ssec.Parser;
+
+import Yaynu.Ssec;
+import Yaynu.Bytes.Search;
+
+// The `SseFrame` alias (`Array String`) lives in the `Yaynu.Ssec`
+// facade; this module imports it back via `import Yaynu.Ssec;`.
+
+// ---- frame_to_event ------------------------------------------------
+
+namespace Parser {
+
+    // Per-frame accumulator. Tracks the four WHATWG field buffers plus
+    // a boolean recording whether `data` was seen at all — WHATWG
+    // dispatches only if the data buffer was written at least once,
+    // even when the value itself is the empty string.
+    //
+    // `data` carries the intermediate representation used during
+    // parsing: each `data:` line appends `value + "\n"`, so the final
+    // dispatched `SseEvent::data` is `_data` with the trailing `\n`
+    // chopped off exactly once.
+    type Accum = struct {
+        _event    : String,
+        _data     : String,
+        _data_set : Bool,
+        _id       : Option String,
+        _retry    : Option I64
+    };
+
+    _accum_empty : Accum;
+    _accum_empty = Accum {
+        _event    : "message",
+        _data     : "",
+        _data_set : false,
+        _id       : Option::none(),
+        _retry    : Option::none()
+    };
+
+    // Construct a Fix `String` from a byte array that does NOT yet
+    // carry a trailing NUL. Embedded NULs inside `bs` are preserved
+    // verbatim — the resulting `String` is byte-transparent, unlike
+    // `_unsafe_from_c_str` (which truncates at the first `\0`).
+    _string_of_bytes : Array U8 -> String;
+    _string_of_bytes = |bs| String { _data : bs.push_back(0_U8) };
+
+    // Strip a single leading `U+0020 SPACE` from `value` per WHATWG.
+    // Only one space is removed — `"  x"` becomes `" x"`. Operates on
+    // the byte level to preserve embedded NULs.
+    _strip_leading_space : String -> String;
+    _strip_leading_space = |value| (
+        let bs = value.get_bytes;
+        // The payload occupies `[0, n - 1)`; the final byte is the
+        // terminator NUL appended by `_string_of_bytes` (or by the
+        // ambient Fix String invariant). An empty payload means the
+        // array is just `[0x00]`.
+        let n = bs.get_size;
+        if n <= 1 { value };
+        if bs.@(0) != ' ' { value };
+        _string_of_bytes(bs.get_sub(1, n - 1))
+    );
+
+    // Split `line` into `(name, value)` according to WHATWG. If the
+    // line has no colon, the entire line is the field name and value
+    // is the empty string. Otherwise the split is at the first colon;
+    // a single leading space is removed from the value.
+    //
+    // Implemented at the byte level so embedded NULs in the value
+    // survive extraction (relevant for the `id:` NUL rule in §9.2.7).
+    _split_line : String -> (String, String);
+    _split_line = |line| (
+        let bs = line.get_bytes;
+        // `bs` includes a trailing NUL; the line payload is `[0, n-1)`.
+        let n = bs.get_size - 1;
+        let payload = bs.get_sub(0, n);
+        match Search::index_of_byte(':', payload) {
+            none() => (line, ""),
+            some(i) => (
+                _string_of_bytes(payload.get_sub(0, i)),
+                _strip_leading_space(_string_of_bytes(payload.get_sub(i + 1, n)))
+            )
+        }
+    );
+
+    // True iff `s` is non-empty and every byte is an ASCII digit
+    // `0x30..=0x39`. WHATWG's retry parser rejects anything else
+    // (signs, whitespace, hex) — the field is ignored entirely when
+    // the check fails.
+    _is_ascii_digits : String -> Bool;
+    _is_ascii_digits = |s| (
+        let bs = s.get_bytes;
+        // `get_bytes` carries a trailing NUL at `n-1`; the printable
+        // portion is `[0, n-1)`. An empty string (n == 1, just NUL)
+        // must return false.
+        let n = bs.get_size - 1;
+        if n <= 0 { false };
+        loop(0, |i|
+            if i >= n { break $ true };
+            let b = bs.@(i);
+            if b < 0x30_U8 || b > 0x39_U8 { break $ false };
+            continue $ i + 1
+        )
+    );
+
+    // True iff `value` contains any `U+0000` byte. WHATWG requires us
+    // to leave the `id` buffer untouched (but still dispatch the
+    // event) when the id value contains NUL — see Decision 6 in the
+    // design.
+    _contains_nul : String -> Bool;
+    _contains_nul = |value| (
+        let bs = value.get_bytes;
+        let n = bs.get_size - 1;  // exclude trailing NUL of the String
+        if n <= 0 { false };
+        loop(0, |i|
+            if i >= n { break $ false };
+            if bs.@(i) == 0_U8 { break $ true };
+            continue $ i + 1
+        )
+    );
+
+    // Apply one line's field to the accumulator. Comment lines (start
+    // with `:`) and unknown fields leave the accumulator unchanged.
+    _apply_line : String -> Accum -> Accum;
+    _apply_line = |line, acc| (
+        // Comment lines start with `:` per WHATWG; they are ignored
+        // completely (not even treated as unknown fields).
+        if line.get_size > 0 && line.get_bytes.@(0) == ':' { acc };
+        let (name, value) = _split_line(line);
+        if name == "event" {
+            acc.set__event(value)
+        };
+        if name == "data" {
+            acc.set__data(acc.@_data + value + "\n").set__data_set(true)
+        };
+        if name == "id" {
+            // WHATWG §9.2.7: only update the id buffer if the value
+            // does not contain NUL. Otherwise leave it as-is so the
+            // event is still dispatched but the id is unchanged.
+            if _contains_nul(value) { acc };
+            acc.set__id(Option::some(value))
+        };
+        if name == "retry" {
+            if !_is_ascii_digits(value) { acc };
+            // Safe: `_is_ascii_digits` ensured the string is a
+            // non-empty run of `0`..`9`.
+            match (from_string(value) : Result ErrMsg I64) {
+                ok(n)  => acc.set__retry(Option::some(n)),
+                err(_) => acc  // defensively ignore; should not happen.
+            }
+        };
+        acc  // unknown field name: ignore.
+    );
+
+    // Strip a leading UTF-8 BOM (`EF BB BF`) if present. This is a
+    // one-shot peel at the very start of the buffer — the caller reuses
+    // this function on carry-over bytes, so the function is intended to
+    // be a no-op unless those exact three bytes sit at index 0.
+    _strip_bom : Array U8 -> Array U8;
+    _strip_bom = |bs| (
+        let n = bs.get_size;
+        if n < 3 { bs };
+        if bs.@(0) != 0xEF_U8 { bs };
+        if bs.@(1) != 0xBB_U8 { bs };
+        if bs.@(2) != 0xBF_U8 { bs };
+        bs.get_sub(3, n)
+    );
+
+    // Determine the length of a line terminator starting at byte `i`
+    // in `bs`. Returns `0` if `bs[i]` is not a terminator byte. The
+    // WHATWG rule is: `\r\n` is a single 2-byte terminator; a bare
+    // `\r` or bare `\n` is a 1-byte terminator. At end-of-buffer a
+    // trailing `\r` is treated as a 1-byte terminator (this matches
+    // the test suite's expectations for `\r\r`; in exchange, callers
+    // who stream chunked input where `\r` and `\n` straddle a chunk
+    // boundary may see `\r` interpreted too eagerly — acceptable for
+    // v0.1, see README for the known-limitation note).
+    _term_len : Array U8 -> I64 -> I64;
+    _term_len = |bs, i| (
+        let b = bs.@(i);
+        if b == 0x0A_U8 { 1 };  // LF
+        if b != 0x0D_U8 { 0 };  // not CR → not a terminator
+        if i + 1 >= bs.get_size { 1 };  // trailing CR
+        if bs.@(i + 1) == 0x0A_U8 { 2 } else { 1 }
+    );
+
+    // Split the buffer into complete SSE frames plus trailing bytes
+    // that did not yet form a complete frame (carry). Pure function.
+    //
+    // Caller contract: on the first read, pass the raw chunk. On
+    // subsequent reads, prepend the previous call's carry to the new
+    // chunk before calling again. BOM stripping is a no-op when the
+    // BOM bytes are absent, so repeated calls on the same running
+    // buffer (carry + chunk) never re-strip.
+    //
+    // Forwarded through the facade as `Yaynu.Ssec::split_frames`. The
+    // `_` prefix here marks the symbol as an implementation detail
+    // that callers reach through the facade, not by direct import.
+    _split_frames : Array U8 -> (Array SseFrame, Array U8);
+    _split_frames = |input| (
+        let bs = _strip_bom(input);
+        let n = bs.get_size;
+        // State: (i, line_start, last_frame_end, frame, frames)
+        //   i              -- scan position
+        //   line_start     -- start of the currently-building line
+        //   last_frame_end -- position just after the last completed
+        //                      frame boundary (used as the carry cut).
+        //   frame          -- lines accumulated for the open frame
+        //   frames         -- completed frames
+        let (_i, _ls, last_end, _frame, frames) = loop(
+            (0, 0, 0, [] : SseFrame, [] : Array SseFrame),
+            |(i, ls, last_end, frame, frames)|
+                if i >= n { break $ (i, ls, last_end, frame, frames) };
+                let tl = _term_len(bs, i);
+                if tl == 0 {
+                    continue $ (i + 1, ls, last_end, frame, frames)
+                };
+                // Line [ls, i) is one complete line terminated by `tl`
+                // bytes. Emit it into the open frame unless it is the
+                // empty (blank) line — the blank line flushes the frame.
+                if i == ls {
+                    // Blank line: flush the current frame (even if empty)
+                    // as one complete `SseFrame` and advance `last_end`
+                    // past the terminator.
+                    let frames = frames.push_back(frame);
+                    continue $ (i + tl, i + tl, i + tl, [], frames)
+                };
+                // Non-blank line: append to the open frame. The `frame`
+                // position does NOT count as frame-end, so `last_end`
+                // stays put — those bytes remain part of carry until a
+                // blank line arrives.
+                let line = _string_of_bytes(bs.get_sub(ls, i));
+                continue $ (i + tl, i + tl, last_end, frame.push_back(line), frames)
+        );
+        (frames, bs.get_sub(last_end, n))
+    );
+
+    // Interpret a single complete SSE frame into an optional event,
+    // per WHATWG HTML Living Standard §9.2.7. Returns `None` when no
+    // `data:` line appeared in the frame (WHATWG dispatches only when
+    // the data buffer was written at least once).
+    //
+    // Forwarded through the facade as `Yaynu.Ssec::frame_to_event`.
+    _frame_to_event : SseFrame -> Option SseEvent;
+    _frame_to_event = |lines| (
+        let acc = lines.to_iter.fold(_accum_empty, |line, acc|
+            _apply_line(line, acc)
+        );
+        if !acc.@_data_set { Option::none() };
+        // Drop the trailing `\n` that `_apply_line` appended after
+        // every `data:` value. This is always exactly one byte.
+        let data_with_tail = acc.@_data;
+        let data_bs = data_with_tail.get_bytes;
+        // `get_bytes` includes the trailing NUL; the data content has
+        // at least one `\n` before that NUL. Drop bytes[n-2] (the
+        // `\n`) by copying everything before it and re-appending NUL.
+        let n = data_bs.get_size;
+        let data = if n >= 2 {
+            let payload = Array::from_map(n - 2, |i| data_bs.@(i));
+            String::_unsafe_from_c_str(payload.push_back(0_U8))
+        } else {
+            ""
+        };
+        Option::some(SseEvent {
+            event : acc.@_event,
+            data  : data,
+            id    : acc.@_id,
+            retry : acc.@_retry
+        })
+    );
+}

@@ -1,0 +1,59 @@
+// Minimal runnable example for ssec-fix.
+//
+//     fix run -f examples/quickstart.fix
+//
+// Connects to Wikimedia's `recentchange` SSE feed — the same endpoint
+// the live test suite uses — prints the first three dispatched
+// events in debug-string form, then closes the stream.
+//
+// This file is not part of the library's build set; list it
+// explicitly on the `fix run` command line (above) when you want to
+// execute it. The code intentionally touches only the public facade
+// (`Yaynu.Ssec`) so it doubles as a smoke test that the re-exports
+// are complete.
+module Main;
+
+import Yaynu.Ssec;
+
+main : IO ();
+main = (
+    let es = EventSource::make("https://stream.wikimedia.org/v2/stream/recentchange")
+        .EventSource::with_max_event_size(4 * 1024 * 1024);
+    let r = *es.EventSource::connect.to_result;
+    match r {
+        err(msg) => eprintln("connect failed: " + msg),
+        ok(iter) => (
+            let _ = *_take_three(iter);
+            EventSource::close(es)
+        )
+    }
+);
+
+// Pull the first three events (or stop early on termination / error).
+// Uses `loop_m` so the `IOFail` side-channel can be inspected per
+// advance without unwinding the whole stream on a single error.
+_take_three : DynIterator (IOFail SseEvent) -> IO ();
+_take_three = |iter0| (
+    loop_m((iter0, 0), |(iter, n)|
+        if n >= 3 { break_m $ () };
+        match iter.advance {
+            none() => (
+                eprintln("stream terminated after " + n.to_string + " events");;
+                break_m $ ()
+            ),
+            some((next, action)) => (
+                let res = *action.to_result;
+                match res {
+                    ok(ev) => (
+                        println(ev.SseEvent::to_string);;
+                        continue_m $ (next, n + 1)
+                    ),
+                    err(msg) => (
+                        eprintln("stream error: " + msg);;
+                        break_m $ ()
+                    )
+                }
+            )
+        }
+    )
+);

@@ -1,0 +1,55 @@
+proj_file_hash = "6663d08f4945963d52f51dd908f10b04"
+
+[[dependencies]]
+name = "bytes"
+version = "0.1.1"
+path = ".fixlang/deps/bytes_0.1.1"
+
+[dependencies.git]
+repo = "https://github.com/sakujiro-inagaki/bytes-fix.git"
+rev = "3d87e3a9d36a44aa1bd86ca61b5cf7f025e2261e"
+
+[[dependencies]]
+name = "httpc"
+version = "0.2.0"
+path = ".fixlang/deps/httpc_0.2.0"
+
+[dependencies.git]
+repo = "https://github.com/sakujiro-inagaki/httpc-fix.git"
+rev = "be7de98290caa31c7987819321ac86d0ee532604"
+
+[[dependencies]]
+name = "io"
+version = "0.1.1"
+path = ".fixlang/deps/io_0.1.1"
+
+[dependencies.git]
+repo = "https://github.com/sakujiro-inagaki/io-fix.git"
+rev = "d58f6dc8fcc823cc3cc733433067eff5b8d10321"
+
+[[dependencies]]
+name = "openssl"
+version = "0.1.1"
+path = ".fixlang/deps/openssl_0.1.1"
+
+[dependencies.git]
+repo = "https://github.com/sakujiro-inagaki/openssl-fix.git"
+rev = "c0452e855cab90ae64a894734fb07846982dbb42"
+
+[[dependencies]]
+name = "tcp"
+version = "0.1.0"
+path = ".fixlang/deps/tcp_0.1.0"
+
+[dependencies.git]
+repo = "https://github.com/sakujiro-inagaki/tcp-fix.git"
+rev = "f1d8741127d1fa5a0f7d56fe40439bd004509270"
+
+[[dependencies]]
+name = "url"
+version = "0.1.0"
+path = ".fixlang/deps/url_0.1.0"
+
+[dependencies.git]
+repo = "https://github.com/sakujiro-inagaki/url-fix.git"
+rev = "569243b448e99291e585b0ebd71c8a380ede11c9"

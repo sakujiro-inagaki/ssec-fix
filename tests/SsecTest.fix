@@ -1,0 +1,640 @@
+module Test;
+
+// Spec `sse-*::§"公開ファサードからの再エクスポート"` requires that
+// `import Yaynu.Ssec` alone resolves every type and function covered
+// by the v0.1 public surface (`SseEvent`, `SseFrame`, `EventSource`
+// and their methods). The public-API tests below rely exclusively on
+// this facade import to verify that re-export is complete.
+import Yaynu.Ssec;
+// The iterator fake (§5.11) drives an internal helper
+// `EventSource::_make_iter` that deliberately sits outside the
+// facade's public surface. Tests for that helper import the
+// sub-module directly.
+import Yaynu.Ssec.EventSource;
+// Gated live-network tests. Their aggregator `test_live_all`
+// short-circuits each case with a `SKIP` line when
+// `SSEC_FIX_LIVE_TESTS=1` is not set, so the offline test run stays
+// deterministic.
+import Test.SsecLive;
+
+// ---- harness ----
+
+// Minimal assertion helper mirroring httpc-fix / url-fix style: prints
+// `PASS <label>` or `FAIL <label>` on stderr so `fix test` output is
+// greppable.
+_check : String -> Bool -> IO ();
+_check = |label, ok| (
+    if ok {
+        eprintln("PASS " + label)
+    } else {
+        eprintln("FAIL " + label)
+    }
+);
+
+// ---- §2 SseEvent ----
+
+test_sse_event_empty_defaults : IO ();
+test_sse_event_empty_defaults = (
+    let e = SseEvent::empty;
+    _check("SseEvent::empty event == 'message'", e.@event == "message");;
+    _check("SseEvent::empty data == ''",         e.@data == "");;
+    _check("SseEvent::empty id == None",         e.@id.is_none);;
+    _check("SseEvent::empty retry == None",      e.@retry.is_none);;
+    pure()
+);
+
+test_sse_event_to_string_minimal : IO ();
+test_sse_event_to_string_minimal = (
+    let e = SseEvent {
+        event : "message",
+        data  : "hello",
+        id    : Option::none(),
+        retry : Option::none()
+    };
+    let s = e.SseEvent::to_string;
+    _check("to_string minimal contains event=message", s.find("event=message", 0).is_some);;
+    _check("to_string minimal contains data quote",    s.find("data=\"hello\"", 0).is_some);;
+    _check("to_string minimal no id keyword",          s.find(" id=", 0).is_none);;
+    _check("to_string minimal no retry keyword",       s.find(" retry=", 0).is_none);;
+    pure()
+);
+
+test_sse_event_to_string_full : IO ();
+test_sse_event_to_string_full = (
+    let e = SseEvent {
+        event : "update",
+        data  : "payload",
+        id    : Option::some("42"),
+        retry : Option::some(5000)
+    };
+    let s = e.SseEvent::to_string;
+    _check("to_string full contains event=update",     s.find("event=update", 0).is_some);;
+    _check("to_string full contains data=\"payload\"", s.find("data=\"payload\"", 0).is_some);;
+    _check("to_string full contains id=42",            s.find(" id=42", 0).is_some);;
+    _check("to_string full contains retry=5000",       s.find(" retry=5000", 0).is_some);;
+    pure()
+);
+
+test_sse_event_to_string_empty_data : IO ();
+test_sse_event_to_string_empty_data = (
+    let e = SseEvent {
+        event : "message",
+        data  : "",
+        id    : Option::none(),
+        retry : Option::none()
+    };
+    let s = e.SseEvent::to_string;
+    // Empty data must be distinguishable from missing data: the
+    // quoted `data=""` is the contract.
+    _check("to_string empty data contains data=\"\"", s.find("data=\"\"", 0).is_some);;
+    pure()
+);
+
+// ---- §3 frame_to_event ----
+
+// Helper: a String containing an embedded `U+0000` byte. Built by
+// direct struct construction because `_unsafe_from_c_str` truncates
+// at the first NUL (it's a `strlen`-based converter).
+_str_with_nul : String;
+_str_with_nul = (
+    let bytes : Array U8 = [
+        'w', 'i', 't', 'h',
+        0_U8,
+        'n', 'u', 'l',
+        0_U8
+    ];
+    String { _data : bytes }
+);
+
+test_frame_data_only : IO ();
+test_frame_data_only = (
+    match frame_to_event(["data: hello"]) {
+        none() => _check("frame_to_event data only: got Some", false),
+        some(e) => (
+            _check("frame data only: event=message", e.@event == "message");;
+            _check("frame data only: data=hello",    e.@data == "hello");;
+            _check("frame data only: id=None",       e.@id.is_none);;
+            _check("frame data only: retry=None",    e.@retry.is_none);;
+            pure()
+        )
+    }
+);
+
+test_frame_event_and_data : IO ();
+test_frame_event_and_data = (
+    match frame_to_event(["event: update", "data: hello"]) {
+        none() => _check("frame event+data: got Some", false),
+        some(e) => (
+            _check("frame event+data: event=update", e.@event == "update");;
+            _check("frame event+data: data=hello",   e.@data == "hello");;
+            pure()
+        )
+    }
+);
+
+test_frame_multi_data : IO ();
+test_frame_multi_data = (
+    match frame_to_event(["data: line1", "data: line2"]) {
+        none() => _check("frame multi data: got Some", false),
+        some(e) => (
+            _check("frame multi data: data joined by \\n", e.@data == "line1\nline2");;
+            pure()
+        )
+    }
+);
+
+test_frame_id : IO ();
+test_frame_id = (
+    match frame_to_event(["id: 42", "data: x"]) {
+        none() => _check("frame id: got Some", false),
+        some(e) => (
+            _check("frame id: id=Some(42)", e.@id.is_some && e.@id.as_some == "42");;
+            _check("frame id: data=x",      e.@data == "x");;
+            pure()
+        )
+    }
+);
+
+test_frame_retry : IO ();
+test_frame_retry = (
+    match frame_to_event(["retry: 5000", "data: x"]) {
+        none() => _check("frame retry: got Some", false),
+        some(e) => (
+            _check("frame retry: retry=Some(5000)",
+                e.@retry.is_some && e.@retry.as_some == 5000);;
+            pure()
+        )
+    }
+);
+
+test_frame_retry_non_numeric : IO ();
+test_frame_retry_non_numeric = (
+    match frame_to_event(["retry: abc", "data: x"]) {
+        none() => _check("frame retry non-numeric: got Some", false),
+        some(e) => (
+            _check("frame retry non-numeric: retry=None", e.@retry.is_none);;
+            _check("frame retry non-numeric: data=x",     e.@data == "x");;
+            pure()
+        )
+    }
+);
+
+test_frame_comment_only : IO ();
+test_frame_comment_only = (
+    _check("frame comment-only: returns None",
+        frame_to_event([": comment"]).is_none)
+);
+
+test_frame_event_only : IO ();
+test_frame_event_only = (
+    _check("frame event-only: returns None",
+        frame_to_event(["event: ping"]).is_none)
+);
+
+test_frame_data_empty : IO ();
+test_frame_data_empty = (
+    match frame_to_event(["data:"]) {
+        none() => _check("frame 'data:': got Some", false),
+        some(e) => (
+            _check("frame 'data:': data==''", e.@data == "");;
+            pure()
+        )
+    }
+);
+
+test_frame_leading_space_once : IO ();
+test_frame_leading_space_once = (
+    // Input: `data:  hello` — two spaces after the colon; only one
+    // stripped, so the remaining `data` starts with a single space.
+    match frame_to_event(["data:  hello"]) {
+        none() => _check("frame leading-space: got Some", false),
+        some(e) => (
+            _check("frame leading-space: data=' hello'", e.@data == " hello");;
+            pure()
+        )
+    }
+);
+
+test_frame_unknown_field : IO ();
+test_frame_unknown_field = (
+    match frame_to_event(["unknown: field", "data: x"]) {
+        none() => _check("frame unknown field: got Some", false),
+        some(e) => (
+            _check("frame unknown field: data=x", e.@data == "x");;
+            pure()
+        )
+    }
+);
+
+test_frame_id_contains_nul : IO ();
+test_frame_id_contains_nul = (
+    match frame_to_event(["id: " + _str_with_nul, "data: x"]) {
+        none() => _check("frame id NUL: got Some", false),
+        some(e) => (
+            _check("frame id NUL: id=None (spec §9.2.7)", e.@id.is_none);;
+            _check("frame id NUL: data=x still dispatched", e.@data == "x");;
+            pure()
+        )
+    }
+);
+
+test_frame_no_colon : IO ();
+test_frame_no_colon = (
+    // "data" (no colon) is treated as field name with empty value.
+    // Paired with "data: x", the `data` buffer becomes "" + "\n" + "x"
+    // = "\nx" (after the final trailing "\n" is chopped).
+    match frame_to_event(["data", "data: x"]) {
+        none() => _check("frame no-colon: got Some", false),
+        some(e) => (
+            _check("frame no-colon: data=='\\nx'", e.@data == "\nx");;
+            pure()
+        )
+    }
+);
+
+// ---- §5.11 EventSource iterator (fake stream) ----
+//
+// The production iterator pulls from `Response::read_body_until`, but
+// `EventSource::_make_iter` is polymorphic in the read step. Driving
+// it with a fake step that yields pre-canned bytes from an
+// `Array (Array U8)` exercises the iterator's branching logic without
+// ever opening a socket.
+//
+// The fake's state (next-chunk index) has to persist across
+// closure calls, which Fix does not express at the value level —
+// closures capture by value. We borrow the same `Destructor Ptr` cell
+// pattern used inside `EventSource.fix` (and `Yaynu.Http.Pool`), but
+// specialized to the test state.
+
+type TestState = box struct {
+    _chunks  : Array (Array U8),
+    _i       : I64,
+    _err_at  : Option (I64, String)
+};
+
+type TestCell = unbox struct {
+    _slot : Destructor Ptr
+};
+
+namespace TestCell {
+
+    _calloc : I64 -> I64 -> IO Ptr;
+    _calloc = |count, sz| FFI_CALL_IO[Ptr calloc(I64, I64), count, sz];
+
+    _free : Ptr -> IO ();
+    _free = |p| FFI_CALL_IO[() free(Ptr), p];
+
+    _load : Ptr -> IO Ptr;
+    _load = |slot| (
+        let scratch : Array Ptr = [nullptr];
+        let (scratch, _) = *scratch.mutate_boxed_io(|dst|
+            let _ = *FFI_CALL_IO[Ptr memcpy(Ptr, Ptr, I64), dst, slot, 8_I64];
+            pure $ ()
+        );
+        pure $ scratch.@(0)
+    );
+
+    _store : Ptr -> Ptr -> IO ();
+    _store = |slot, val| (
+        let scratch : Array Ptr = [val];
+        scratch.borrow_boxed_io(|src|
+            let _ = *FFI_CALL_IO[Ptr memcpy(Ptr, Ptr, I64), slot, src, 8_I64];
+            pure $ ()
+        )
+    );
+
+    _finalize : Ptr -> IO Ptr;
+    _finalize = |p| (
+        let cur = *TestCell::_load(p);
+        let _ = *(
+            if cur == nullptr { pure $ () }
+            else (
+                let _ : Array U8 = *Std::FFI::boxed_from_retained_ptr(cur);
+                pure $ ()
+            )
+        );
+        TestCell::_free(p);;
+        pure $ nullptr
+    );
+
+    new : TestState -> IO TestCell;
+    new = |init| (
+        let slot = *TestCell::_calloc(1_I64, 8_I64);
+        if slot == nullptr { undefined("TestCell: calloc failed") };
+        let init_ptr = *Std::FFI::boxed_to_retained_ptr(init);
+        TestCell::_store(slot, init_ptr);;
+        let dtor = *Std::FFI::Destructor::make(slot, TestCell::_finalize);
+        pure $ TestCell { _slot : dtor }
+    );
+
+    modify : (TestState -> (TestState, a)) -> TestCell -> IO a;
+    modify = |f, cell| (
+        cell.@_slot.borrow_io(|slot|
+            let cur_ptr = *TestCell::_load(slot);
+            let cur = *(
+                if cur_ptr == nullptr {
+                    undefined("TestCell: cell uninitialized")
+                } else {
+                    Std::FFI::boxed_from_retained_ptr(cur_ptr)
+                }
+            );
+            let (new_st, result) = f(cur);
+            let new_ptr = *Std::FFI::boxed_to_retained_ptr(new_st);
+            TestCell::_store(slot, new_ptr);;
+            pure $ result
+        )
+    );
+}
+
+// Build a `EventSource::ReadStep` backed by the pre-canned chunks in
+// `cell`. Calls past the end of the array return the empty array
+// (iterator EOF). If `_err_at` names an index, the corresponding call
+// throws that error message instead of returning bytes.
+_fake_step : TestCell -> EventSource::ReadStep;
+_fake_step = |cell| (|_max_size| (
+    let st = *(TestCell::modify(|s| (s, s), cell)).lift;
+    let i = st.@_i;
+    // Err-injection check: fire at index `i` if configured.
+    let fail = match st.@_err_at {
+        some((ei, msg)) => if ei == i { Option::some(msg) } else { Option::none() },
+        none()          => Option::none()
+    };
+    match fail {
+        some(msg) => throw $ msg,
+        none() => (
+            let chunks = st.@_chunks;
+            // Advance index even on EOF so a bug that re-reads past
+            // EOF is visible in logs.
+            let _ = *(TestCell::modify(|s| (s.set__i(s.@_i + 1), ()), cell)).lift;
+            if i >= chunks.get_size { pure $ ([] : Array U8) };
+            pure $ chunks.@(i)
+        )
+    }
+));
+
+// Collect up to `limit` items from the iterator. Returns `(events,
+// errors_before_termination, terminated_cleanly)`. Uses
+// `unsafe_perform` to run each yielded `IOFail` element.
+_drain_iter : I64 -> DynIterator (IOFail SseEvent) -> (Array SseEvent, Array String, Bool);
+_drain_iter = |limit, iter0| (
+    loop((iter0, [] : Array SseEvent, [] : Array String, 0), |(iter, evs, errs, n)|
+        if n >= limit {
+            // Consumed the allowance without termination — return
+            // what we have and report no clean terminate.
+            break $ (evs, errs, false)
+        };
+        match iter.advance {
+            none() => break $ (evs, errs, true),
+            some((next, action)) => (
+                let res = IO::unsafe_perform(action.to_result);
+                match res {
+                    ok(ev)   => continue $ (next, evs.push_back(ev), errs, n + 1),
+                    err(msg) => continue $ (next, evs, errs.push_back(msg), n + 1)
+                }
+            )
+        }
+    )
+);
+
+test_iter_three_events : IO ();
+test_iter_three_events = (
+    // Three events in two chunks: first chunk carries two full frames
+    // plus a partial; second chunk completes the third frame.
+    let chunks : Array (Array U8) = [
+        _bytes_of("event: a\ndata: 1\n\nevent: b\ndata: 2\n\ndata: "),
+        _bytes_of("3\n\n")
+    ];
+    let cell = *TestCell::new(TestState { _chunks : chunks, _i : 0, _err_at : Option::none() });
+    let step = _fake_step(cell);
+    let iter = EventSource::_make_iter(1024, step, [] : Array U8, [] : Array SseFrame);
+    let (evs, errs, term) = _drain_iter(10, iter);
+    _check("iter 3 events: yielded 3",          evs.get_size == 3);;
+    _check("iter 3 events: terminated cleanly", term);;
+    _check("iter 3 events: no errors",          errs.get_size == 0);;
+    _check("iter 3 events: ev[0] event=a data=1",
+        evs.get_size >= 1 && evs.@(0).@event == "a" && evs.@(0).@data == "1");;
+    _check("iter 3 events: ev[1] event=b data=2",
+        evs.get_size >= 2 && evs.@(1).@event == "b" && evs.@(1).@data == "2");;
+    _check("iter 3 events: ev[2] event=message data=3",
+        evs.get_size >= 3 && evs.@(2).@event == "message" && evs.@(2).@data == "3");;
+    pure()
+);
+
+test_iter_skip_comment_frame : IO ();
+test_iter_skip_comment_frame = (
+    // Comment-only frame between two data frames. The iterator must
+    // yield 2 events, not 3, and must not stall on the comment.
+    let chunks : Array (Array U8) = [
+        _bytes_of(": heartbeat\n\ndata: a\n\ndata: b\n\n")
+    ];
+    let cell = *TestCell::new(TestState { _chunks : chunks, _i : 0, _err_at : Option::none() });
+    let step = _fake_step(cell);
+    let iter = EventSource::_make_iter(1024, step, [] : Array U8, [] : Array SseFrame);
+    let (evs, errs, term) = _drain_iter(5, iter);
+    _check("iter comment skip: 2 events", evs.get_size == 2);;
+    _check("iter comment skip: terminated", term);;
+    _check("iter comment skip: no errors",  errs.get_size == 0);;
+    _check("iter comment skip: ev[0].data=a",
+        evs.get_size >= 1 && evs.@(0).@data == "a");;
+    _check("iter comment skip: ev[1].data=b",
+        evs.get_size >= 2 && evs.@(1).@data == "b");;
+    pure()
+);
+
+test_iter_mid_stream_error : IO ();
+test_iter_mid_stream_error = (
+    // First chunk delivers one event. Second read throws — the
+    // iterator must yield the event, then an err, then terminate.
+    let chunks : Array (Array U8) = [_bytes_of("data: ok\n\n")];
+    let cell = *TestCell::new(TestState {
+        _chunks  : chunks,
+        _i       : 0,
+        _err_at  : Option::some((1, "network: connection reset by peer"))
+    });
+    let step = _fake_step(cell);
+    let iter = EventSource::_make_iter(1024, step, [] : Array U8, [] : Array SseFrame);
+    let (evs, errs, term) = _drain_iter(10, iter);
+    _check("iter mid-err: 1 event",           evs.get_size == 1);;
+    _check("iter mid-err: 1 error",           errs.get_size == 1);;
+    _check("iter mid-err: terminated",        term);;
+    _check("iter mid-err: ev.data=ok",
+        evs.get_size >= 1 && evs.@(0).@data == "ok");;
+    pure()
+);
+
+test_iter_size_limit_exceeded : IO ();
+test_iter_size_limit_exceeded = (
+    // The step throws the `read_body_until` size-limit error; the
+    // iterator must re-tag it as `event size limit exceeded: ...`
+    // per spec §"max_event_size を超えるフレームはエラー".
+    let cell = *TestCell::new(TestState {
+        _chunks  : [],
+        _i       : 0,
+        _err_at  : Option::some((0, "httpc: body read: until: limit exceeded"))
+    });
+    let step = _fake_step(cell);
+    let iter = EventSource::_make_iter(16, step, [] : Array U8, [] : Array SseFrame);
+    let (evs, errs, term) = _drain_iter(5, iter);
+    _check("iter size-limit: 0 events",     evs.get_size == 0);;
+    _check("iter size-limit: 1 error",      errs.get_size == 1);;
+    _check("iter size-limit: terminated",   term);;
+    _check("iter size-limit: msg tagged 'event size limit exceeded'",
+        errs.get_size >= 1 && errs.@(0).find("event size limit exceeded", 0).is_some);;
+    pure()
+);
+
+// ---- §4 split_frames ----
+
+// Convert a String literal to a byte array (no trailing NUL) so we
+// can feed it to `split_frames` as-if it arrived off the wire.
+_bytes_of : String -> Array U8;
+_bytes_of = |s| s.get_bytes.pop_back;
+
+// Structural equality for `Array SseFrame`.
+_arr_str_eq : Array String -> Array String -> Bool;
+_arr_str_eq = |a, b| (
+    let n = a.get_size;
+    if n != b.get_size { false };
+    loop(0, |i|
+        if i >= n { break $ true };
+        if a.@(i) != b.@(i) { break $ false };
+        continue $ i + 1
+    )
+);
+
+_frames_eq : Array SseFrame -> Array SseFrame -> Bool;
+_frames_eq = |a, b| (
+    let n = a.get_size;
+    if n != b.get_size { false };
+    loop(0, |i|
+        if i >= n { break $ true };
+        if !_arr_str_eq(a.@(i), b.@(i)) { break $ false };
+        continue $ i + 1
+    )
+);
+
+_bytes_eq : Array U8 -> Array U8 -> Bool;
+_bytes_eq = |a, b| a == b;
+
+test_split_single_lf : IO ();
+test_split_single_lf = (
+    let (frames, carry) = split_frames(_bytes_of("data: foo\n\n"));
+    _check("split single LF: 1 frame",           frames.get_size == 1);;
+    _check("split single LF: frame[0] = ['data: foo']",
+        frames.get_size == 1 && _arr_str_eq(frames.@(0), ["data: foo"]));;
+    _check("split single LF: carry empty",       carry.get_size == 0);;
+    pure()
+);
+
+test_split_two_frames_lf : IO ();
+test_split_two_frames_lf = (
+    let (frames, carry) = split_frames(_bytes_of("data: foo\n\ndata: bar\n\n"));
+    _check("split 2 LF frames: 2 frames",        frames.get_size == 2);;
+    _check("split 2 LF frames: frame[0]",        frames.get_size >= 1 && _arr_str_eq(frames.@(0), ["data: foo"]));;
+    _check("split 2 LF frames: frame[1]",        frames.get_size >= 2 && _arr_str_eq(frames.@(1), ["data: bar"]));;
+    _check("split 2 LF frames: carry empty",     carry.get_size == 0);;
+    pure()
+);
+
+test_split_trailing_incomplete : IO ();
+test_split_trailing_incomplete = (
+    let (frames, carry) = split_frames(_bytes_of("data: foo\n\ndata: bar"));
+    _check("split trailing incomplete: 1 frame", frames.get_size == 1);;
+    _check("split trailing incomplete: frame[0]",
+        frames.get_size == 1 && _arr_str_eq(frames.@(0), ["data: foo"]));;
+    _check("split trailing incomplete: carry == 'data: bar'",
+        _bytes_eq(carry, _bytes_of("data: bar")));;
+    pure()
+);
+
+test_split_crlf : IO ();
+test_split_crlf = (
+    let (frames, carry) = split_frames(_bytes_of("data: foo\r\n\r\n"));
+    _check("split CRLF: 1 frame",     frames.get_size == 1);;
+    _check("split CRLF: frame[0]",    frames.get_size == 1 && _arr_str_eq(frames.@(0), ["data: foo"]));;
+    _check("split CRLF: carry empty", carry.get_size == 0);;
+    pure()
+);
+
+test_split_cr_only : IO ();
+test_split_cr_only = (
+    let (frames, carry) = split_frames(_bytes_of("data: foo\r\r"));
+    _check("split CR only: 1 frame",     frames.get_size == 1);;
+    _check("split CR only: frame[0]",    frames.get_size == 1 && _arr_str_eq(frames.@(0), ["data: foo"]));;
+    _check("split CR only: carry empty", carry.get_size == 0);;
+    pure()
+);
+
+test_split_bom_prefix : IO ();
+test_split_bom_prefix = (
+    let bs = [0xEF_U8, 0xBB_U8, 0xBF_U8].append(_bytes_of("data: foo\n\n"));
+    let (frames, carry) = split_frames(bs);
+    _check("split BOM+frame: 1 frame", frames.get_size == 1);;
+    _check("split BOM+frame: frame[0]",
+        frames.get_size == 1 && _arr_str_eq(frames.@(0), ["data: foo"]));;
+    _check("split BOM+frame: carry empty", carry.get_size == 0);;
+    pure()
+);
+
+test_split_bom_only : IO ();
+test_split_bom_only = (
+    let (frames, carry) = split_frames([0xEF_U8, 0xBB_U8, 0xBF_U8]);
+    _check("split BOM only: no frames",      frames.get_size == 0);;
+    _check("split BOM only: carry empty",    carry.get_size == 0);;
+    pure()
+);
+
+test_split_empty : IO ();
+test_split_empty = (
+    let (frames, carry) = split_frames([]);
+    _check("split empty: no frames",   frames.get_size == 0);;
+    _check("split empty: carry empty", carry.get_size == 0);;
+    pure()
+);
+
+test_split_comment_only_frame : IO ();
+test_split_comment_only_frame = (
+    let (frames, carry) = split_frames(_bytes_of(": heartbeat\n\n"));
+    _check("split comment-only: 1 frame",        frames.get_size == 1);;
+    _check("split comment-only: frame[0] raw",
+        frames.get_size == 1 && _arr_str_eq(frames.@(0), [": heartbeat"]));;
+    _check("split comment-only: carry empty",    carry.get_size == 0);;
+    pure()
+);
+
+test : IO ();
+test = (
+    test_sse_event_empty_defaults;;
+    test_sse_event_to_string_minimal;;
+    test_sse_event_to_string_full;;
+    test_sse_event_to_string_empty_data;;
+    test_frame_data_only;;
+    test_frame_event_and_data;;
+    test_frame_multi_data;;
+    test_frame_id;;
+    test_frame_retry;;
+    test_frame_retry_non_numeric;;
+    test_frame_comment_only;;
+    test_frame_event_only;;
+    test_frame_data_empty;;
+    test_frame_leading_space_once;;
+    test_frame_unknown_field;;
+    test_frame_id_contains_nul;;
+    test_frame_no_colon;;
+    test_split_single_lf;;
+    test_split_two_frames_lf;;
+    test_split_trailing_incomplete;;
+    test_split_crlf;;
+    test_split_cr_only;;
+    test_split_bom_prefix;;
+    test_split_bom_only;;
+    test_split_empty;;
+    test_split_comment_only_frame;;
+    test_iter_three_events;;
+    test_iter_skip_comment_frame;;
+    test_iter_mid_stream_error;;
+    test_iter_size_limit_exceeded;;
+    // Gated live tests (SKIP when env var not set).
+    Test.SsecLive::test_live_all;;
+    pure()
+);

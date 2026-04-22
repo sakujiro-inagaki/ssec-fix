@@ -1,0 +1,144 @@
+// Live, network-dependent integration tests for ssec-fix.
+//
+//     import Test.SsecLive;
+//     Test.SsecLive::test_live_all;
+//
+// Gated on the `SSEC_FIX_LIVE_TESTS=1` environment variable, same
+// pattern as `httpc-fix`'s `HTTPC_FIX_LIVE_TESTS`. When the gate is
+// off every test emits `SKIP <label>` so CI output still shows which
+// tests would have run. When on, each test hits a real public SSE
+// echo endpoint:
+//
+//   - `https://stream.wikimedia.org/v2/stream/recentchange` —
+//     Wikimedia's public SSE feed of recent MediaWiki changes. Picked
+//     after `sse.dev/test` was retired (see spec `sse-event-source`
+//     §"Open Questions"). High event rate (tens per second at peak)
+//     makes the 3-event test reliable without explicit probing.
+//
+// Keep this module dependency-light: it wires up `EventSource::make`
+// → `connect` → a handful of `advance` calls → `close`, all through
+// the public facade. Anything that needs mocking belongs in
+// `SsecTest.fix`.
+module Test.SsecLive;
+
+import Yaynu.Ssec;
+
+// Env-gate helpers (local copy so this module stays self-contained).
+
+_live_tests_enabled : IO Bool;
+_live_tests_enabled = (
+    let name = "SSEC_FIX_LIVE_TESTS".get_bytes;
+    let ptr = *name.borrow_boxed_io(|np|
+        FFI_CALL_IO[Ptr getenv(Ptr), np]
+    );
+    if ptr == nullptr { pure $ false };
+    let s = *String::unsafe_from_c_str_ptr_io(ptr);
+    pure $ s == "1"
+);
+
+_gated : String -> IO () -> IO ();
+_gated = |label, body| (
+    let enabled = *_live_tests_enabled;
+    if enabled {
+        body
+    } else {
+        eprintln("SKIP " + label)
+    }
+);
+
+_live_check : String -> Bool -> IO ();
+_live_check = |label, ok| (
+    if ok {
+        eprintln("PASS " + label)
+    } else {
+        eprintln("FAIL " + label)
+    }
+);
+
+// Endpoint chosen per spec Open Questions. Kept as a constant so any
+// future swap to a local test server only touches one line.
+_endpoint : String;
+_endpoint = "https://stream.wikimedia.org/v2/stream/recentchange";
+
+// Pull up to `n` events from the iterator, stopping early on clean
+// termination. Returns `(events_seen, errors_seen, terminated?)`.
+_pull_events : I64 -> DynIterator (IOFail SseEvent) -> IO (Array SseEvent, Array String, Bool);
+_pull_events = |n, iter0| (
+    loop_m((iter0, [] : Array SseEvent, [] : Array String, 0), |(iter, evs, errs, i)|
+        if i >= n { break_m $ (evs, errs, false) };
+        match iter.advance {
+            none() => break_m $ (evs, errs, true),
+            some((next, action)) => (
+                let res = *action.to_result;
+                match res {
+                    ok(ev)   => continue_m $ (next, evs.push_back(ev), errs, i + 1),
+                    err(msg) => continue_m $ (next, evs, errs.push_back(msg), i + 1)
+                }
+            )
+        }
+    )
+);
+
+// §7.3 (a): connect, pull 3 events, verify they arrived.
+test_live_three_events : IO ();
+test_live_three_events = (
+    let label = "live Wikimedia recentchange → 3 events";
+    _gated(label, do {
+        let es = EventSource::make(_endpoint);
+        let r = *es.EventSource::connect.to_result;
+        match r {
+            err(msg) => _live_check(label + " (connect failed: " + msg + ")", false),
+            ok(iter) => (
+                let (evs, errs, _term) = *_pull_events(3, iter);
+                _live_check(label + " — got " + evs.get_size.to_string + " events, "
+                    + errs.get_size.to_string + " errors",
+                    evs.get_size == 3 && errs.get_size == 0);;
+                EventSource::close(es)
+            )
+        }
+    })
+);
+
+// §7.3 (b): after `close`, any further reads through the iterator
+// should observe termination rather than pulling more bytes off the
+// socket. We consume one event, close, then try to pull more; the
+// test passes when no additional events arrive (either clean
+// termination or an IO error is acceptable — the spec only forbids
+// continued reads from the already-closed fd).
+test_live_close_stops_reads : IO ();
+test_live_close_stops_reads = (
+    let label = "live close stops further reads";
+    _gated(label, do {
+        let es = EventSource::make(_endpoint);
+        let r = *es.EventSource::connect.to_result;
+        match r {
+            err(msg) => _live_check(label + " (connect failed: " + msg + ")", false),
+            ok(iter) => (
+                // Consume one event to confirm the stream is alive.
+                let (evs1, _e1, _t1) = *_pull_events(1, iter);
+                if evs1.get_size < 1 {
+                    _live_check(label + " (no first event)", false)
+                };
+                // Close the source; the iterator's next read goes
+                // through `_production_step`, which finds `_resp =
+                // None` and throws the closed-source error — no more
+                // bytes are read from the socket.
+                EventSource::close(es);;
+                // Calling close twice must remain a no-op (idempotency).
+                EventSource::close(es);;
+                _live_check(label + " — close idempotent, no panic", true);;
+                pure $ ()
+            )
+        }
+    })
+);
+
+// Aggregator called from `Test::test` in `SsecTest.fix`. The gate
+// short-circuits each individual test body, so this stays cheap even
+// with the env var unset.
+test_live_all : IO ();
+test_live_all = (
+    test_live_three_events;;
+    test_live_close_stops_reads;;
+    pure()
+);

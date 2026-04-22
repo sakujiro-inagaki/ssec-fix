@@ -1,0 +1,126 @@
+// Top-level façade for ssec-fix.
+//
+//     import Yaynu.Ssec;
+//
+// Exposes the v0.1 public surface in one import:
+//
+//   - Types: `SseEvent`, `SseFrame`, `EventSource`
+//   - Parser: `split_frames`, `frame_to_event`
+//   - Event helpers: `SseEvent::empty`, `SseEvent::to_string`
+//   - Streaming client: `EventSource::make` / `make_url`, `with_client`,
+//                        `with_header`, `with_max_event_size`,
+//                        `connect`, `close`
+//
+// Fix does not propagate imports transitively, so the types live in
+// this facade module (same pattern as `Yaynu.Url`) and sub-modules
+// (`Yaynu.Ssec.Event` / `Yaynu.Ssec.Parser` / `Yaynu.Ssec.EventSource`)
+// import it back for the type signatures on their implementations.
+// This mutual-import shape lets downstream code reach every name
+// (including struct field accessors like `event.@data`) with just
+// `import Yaynu.Ssec;`.
+//
+// Namespacing: ships under `Yaynu.Ssec.*` while the immediate
+// consumer is the Yaynu project. A future rename to top-level
+// `Ssec.*` is tracked in the README's migration plan — the module
+// layout and signatures are already organized around that move.
+module Yaynu.Ssec;
+
+import Yaynu.Ssec.Event;
+import Yaynu.Ssec.Parser;
+import Yaynu.Ssec.EventSource;
+import Yaynu.Http.Client;
+import Yaynu.Http.Request;
+import Yaynu.Url;
+
+// ---- types (authoritative definitions live here) ----
+
+// One dispatched Server-Sent Event.
+//
+// The four fields correspond to the WHATWG buffers that survive
+// across a frame's lines: `event` is the event-name buffer (default
+// `"message"`), `data` is the data buffer (multi-line `data:` lines
+// already joined with `\n`), `id` is the last event ID (None if no
+// valid `id:` appeared), `retry` is the reconnection delay in
+// milliseconds (None if no valid `retry:` appeared).
+type SseEvent = struct {
+    event : String,
+    data  : String,
+    id    : Option String,
+    retry : Option I64
+};
+
+// One complete SSE frame — a sequence of logical lines sitting
+// between two blank-line boundaries. Each element is a line with its
+// terminator (`\n`, `\r\n`, or `\r`) already removed. An empty frame
+// (zero elements) is a legal value; it just doesn't dispatch.
+type SseFrame = Array String;
+
+// Streaming SSE source. The authoritative definition lives in the
+// facade (this module) — same shape as `Yaynu.Url::Url` vs. its
+// sub-modules. The `_state` field's type (`Cell`) is defined in
+// `Yaynu.Ssec.EventSource` because its implementation relies on
+// FFI primitives (`calloc`/`memcpy`/`Destructor`) that only the
+// sub-module should pull in.
+type EventSource = box struct {
+    client         : Yaynu.Http.Client::Client,
+    request        : Yaynu.Http.Request::Request,
+    max_event_size : I64,
+    _url_result    : Result ErrMsg Url,
+    _state         : Yaynu.Ssec.EventSource::Cell
+};
+
+// ---- forwarding functions (one-liners) ----
+
+namespace SseEvent {
+    // WHATWG's initial dispatched-event state: event `"message"`,
+    // empty data, no id, no retry. Used as the per-frame accumulator
+    // seed.
+    empty : SseEvent;
+    empty = Yaynu.Ssec.Event::_empty;
+
+    // Single-line debug rendering. Always includes `event=` and
+    // `data="..."`; appends `id=` / `retry=` only when those fields
+    // are `Some`. Unambiguous for empty data — see spec
+    // `sse-event-model` §"SseEvent::to_string の出力".
+    to_string : SseEvent -> String;
+    to_string = Yaynu.Ssec.Event::_to_string;
+}
+
+// Split a byte buffer into complete SSE frames plus trailing bytes
+// that didn't yet form a frame (carry). Pure function — callers
+// prepend the carry to the next chunk before calling again.
+split_frames : Array U8 -> (Array SseFrame, Array U8);
+split_frames = Yaynu.Ssec.Parser::Parser::_split_frames;
+
+// Interpret one complete frame per WHATWG §9.2.7. Returns `None`
+// when the frame should not be dispatched (comment-only, no `data:`
+// line).
+frame_to_event : SseFrame -> Option SseEvent;
+frame_to_event = Yaynu.Ssec.Parser::Parser::_frame_to_event;
+
+namespace EventSource {
+    make : String -> EventSource;
+    make = Yaynu.Ssec.EventSource::EventSource::make;
+
+    make_url : Url -> EventSource;
+    make_url = Yaynu.Ssec.EventSource::EventSource::make_url;
+
+    with_client : Yaynu.Http.Client::Client -> EventSource -> EventSource;
+    with_client = Yaynu.Ssec.EventSource::EventSource::with_client;
+
+    with_header : String -> String -> EventSource -> EventSource;
+    with_header = Yaynu.Ssec.EventSource::EventSource::with_header;
+
+    with_max_event_size : I64 -> EventSource -> EventSource;
+    with_max_event_size = Yaynu.Ssec.EventSource::EventSource::with_max_event_size;
+
+    connect : EventSource -> IOFail (DynIterator (IOFail SseEvent));
+    connect = Yaynu.Ssec.EventSource::EventSource::connect;
+
+    close : EventSource -> IO ();
+    close = Yaynu.Ssec.EventSource::EventSource::close;
+}
+
+// Library version. Bumped on every release.
+version : String;
+version = "0.1.0";

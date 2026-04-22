@@ -1,0 +1,41 @@
+// Implementations of the `SseEvent` helpers.
+//
+//     import Yaynu.Ssec.Event;
+//
+// The `SseEvent` type itself lives in the `Yaynu.Ssec` facade (Fix
+// does not propagate imports transitively — keeping the type there
+// lets consumers get the full API with a single `import Yaynu.Ssec;`).
+// This sub-module carries the default value and the debug-string
+// formatter and nothing else.
+module Yaynu.Ssec.Event;
+
+import Yaynu.Ssec;
+
+// WHATWG's initial state for a not-yet-dispatched event. Forwarded
+// through the facade as `Yaynu.Ssec::SseEvent::empty`.
+_empty : SseEvent;
+_empty = SseEvent {
+    event : "message",
+    data  : "",
+    id    : Option::none(),
+    retry : Option::none()
+};
+
+// Human-readable single-line rendering for debugging and test
+// assertions. Always emits `event=...` and `data="..."` (quoting
+// makes empty data visually distinct from missing data); appends
+// ` id=...` / ` retry=...` only when those fields are `Some`. Not a
+// wire format — never parse this back. Forwarded through the facade
+// as `Yaynu.Ssec::SseEvent::to_string`.
+_to_string : SseEvent -> String;
+_to_string = |e| (
+    let base = "event=" + e.@event + " data=\"" + e.@data + "\"";
+    let with_id = match e.@id {
+        some(s) => base + " id=" + s,
+        none()  => base
+    };
+    match e.@retry {
+        some(n) => with_id + " retry=" + n.to_string,
+        none()  => with_id
+    }
+);

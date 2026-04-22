@@ -1,0 +1,461 @@
+// High-level streaming client for SSE.
+//
+//     import Yaynu.Ssec.EventSource;
+//
+// Takes a URL (or parsed `Url`), sends a GET with the standard
+// streaming headers (`Accept: text/event-stream`, `Cache-Control: no-
+// cache`, no read timeout), and exposes the dispatched events as a
+// `DynIterator (IOFail SseEvent)`.
+//
+// The iterator pattern chosen here — `IOFail (DynIterator (IOFail
+// SseEvent))` — separates the two layers of failure that matter for
+// SSE consumers:
+//
+//   - **Outer `IOFail`**: connection setup failed (DNS, TCP, TLS,
+//     non-stream response). The caller handles this once, before
+//     entering the per-event loop.
+//   - **Inner `IOFail SseEvent`** in each iterator element: a per-
+//     event failure (a mid-stream chunk read error, or a frame larger
+//     than `max_event_size`). The caller handles these per event and
+//     the iterator terminates on the next `advance` after an error
+//     (per spec `sse-event-source` §"connect の戻り値").
+//
+// `DynIterator`'s `next` is pure (`() -> Option (DynIterator a, a)`),
+// yet reading from the socket is unavoidably IO. We bridge the two
+// with `IO::unsafe_perform` inside the `next` thunk — the read and
+// parse happen at advance time, and the yielded `IOFail SseEvent`
+// is either `pure(event)` or `throw(msg)` depending on what already
+// happened. This mirrors the way `Std`'s stdin/stdout handles are
+// constructed via `unsafe_perform`.
+//
+// Internal mutable state (the live `Response HttpConnection`) lives
+// in a `Cell` — a `Destructor Ptr` cell patterned after
+// `Yaynu.Http.Pool`. The cell is shared between the iterator's read
+// step and `EventSource::close`, so calling `close` while the
+// iterator is mid-stream correctly tears down the connection on both
+// sides.
+module Yaynu.Ssec.EventSource;
+
+import Yaynu.Ssec;
+import Yaynu.Ssec.Parser;
+import Yaynu.Http.Client;
+import Yaynu.Http.Connection;
+import Yaynu.Http.Headers;
+import Yaynu.Http.Method;
+import Yaynu.Http.Parser;
+import Yaynu.Http.Request;
+import Yaynu.Http.Response;
+import Yaynu.Io.ByteStream;
+import Yaynu.Url;
+
+// ===========================================================
+// Internal mutable cell for the live `Response`.
+//
+// Patterned after `Yaynu.Http.Pool`'s slot: a `Destructor Ptr` whose
+// payload is a heap-allocated pointer-sized slot. The slot stores a
+// retained pointer to the current state value (`ESState`, below).
+// Because `Destructor` is reference-counted, every copy of the cell
+// shares the same slot — so the iterator's read step and
+// `EventSource::close` (called from a different path) see each
+// other's writes.
+// ===========================================================
+
+// Boxed state payload retained via the slot.
+type ESState = box struct {
+    _resp : Option (Response HttpConnection)
+};
+
+// Pointer-sized mutable slot. `unbox struct` because the cell itself
+// is just a small handle — the payload lives behind the `Destructor`.
+type Cell = unbox struct {
+    _slot : Destructor Ptr
+};
+
+namespace Cell {
+
+    // libc primitives — allocating a single pointer slot.
+    _calloc : I64 -> I64 -> IO Ptr;
+    _calloc = |count, sz| FFI_CALL_IO[Ptr calloc(I64, I64), count, sz];
+
+    _free : Ptr -> IO ();
+    _free = |p| FFI_CALL_IO[() free(Ptr), p];
+
+    // Read the pointer currently stored in `slot`. Same scratch-array
+    // trick as `Yaynu.Http.Pool::_load_slot` — libc wants a pointer
+    // into Fix-owned storage, and a 1-element `Array Ptr` gives that.
+    _load : Ptr -> IO Ptr;
+    _load = |slot| (
+        let scratch : Array Ptr = [nullptr];
+        let (scratch, _) = *scratch.mutate_boxed_io(|dst|
+            let _ = *FFI_CALL_IO[Ptr memcpy(Ptr, Ptr, I64), dst, slot, 8_I64];
+            pure $ ()
+        );
+        pure $ scratch.@(0)
+    );
+
+    // Write `val` into `slot`. The scratch array is dropped right
+    // after the memcpy — we only need it as a safe Fix-side staging
+    // buffer for libc.
+    _store : Ptr -> Ptr -> IO ();
+    _store = |slot, val| (
+        let scratch : Array Ptr = [val];
+        scratch.borrow_boxed_io(|src|
+            let _ = *FFI_CALL_IO[Ptr memcpy(Ptr, Ptr, I64), slot, src, 8_I64];
+            pure $ ()
+        )
+    );
+
+    // Finalizer: drop the retained payload (if any), then free the
+    // slot. Runs when the last `Destructor` ref is dropped.
+    _finalize : Ptr -> IO Ptr;
+    _finalize = |p| (
+        let cur = *_load(p);
+        let _ = *(
+            if cur == nullptr {
+                pure $ ()
+            } else {
+                // At this point the payload's static type `ESState`
+                // is gone; drop the retained refcount by pretending
+                // it's an opaque `Array U8`. The refcount header is
+                // the same for all `Boxed` types, so this correctly
+                // decrements and runs the drop.
+                let _ : Array U8 = *Std::FFI::boxed_from_retained_ptr(cur);
+                pure $ ()
+            }
+        );
+        _free(p);;
+        pure $ nullptr
+    );
+
+    // Allocate a fresh cell pre-loaded with `init`.
+    new : ESState -> IO Cell;
+    new = |init| (
+        let slot = *_calloc(1_I64, 8_I64);
+        if slot == nullptr {
+            undefined("Yaynu.Ssec.EventSource: calloc failed")
+        };
+        let init_ptr = *Std::FFI::boxed_to_retained_ptr(init);
+        _store(slot, init_ptr);;
+        let dtor = *Std::FFI::Destructor::make(slot, _finalize);
+        pure $ Cell { _slot : dtor }
+    );
+
+    // Atomic read-modify-write: retrieve the current state, pass it
+    // to `f`, store `f`'s new state back, return `f`'s side result.
+    // Single-threaded Fix semantics make this trivially safe — the
+    // read/write pair cannot be interleaved.
+    modify : (ESState -> (ESState, a)) -> Cell -> IO a;
+    modify = |f, cell| (
+        cell.@_slot.borrow_io(|slot|
+            let cur_ptr = *_load(slot);
+            let cur = *(
+                if cur_ptr == nullptr {
+                    undefined("Yaynu.Ssec.EventSource: cell uninitialized")
+                } else {
+                    Std::FFI::boxed_from_retained_ptr(cur_ptr)
+                }
+            );
+            let (new_st, result) = f(cur);
+            let new_ptr = *Std::FFI::boxed_to_retained_ptr(new_st);
+            _store(slot, new_ptr);;
+            pure $ result
+        )
+    );
+}
+
+// ===========================================================
+// Iterator driver (I/O-agnostic beyond the read step).
+// ===========================================================
+
+namespace EventSource {
+
+    // Abstract "read one chunk" step used by the iterator. The step
+    // takes the `max_event_size` upper bound and returns the next
+    // bytes observed on the transport, or an `IOFail` error. An empty
+    // result signals end-of-stream.
+    //
+    // Production uses `Response::read_body_until("\n\n", max, resp)`
+    // under the hood (threading the `Response` through the state
+    // cell). Tests supply a fake that pops pre-canned chunks from an
+    // array — both driven through the same iterator loop.
+    type ReadStep = I64 -> IOFail (Array U8);
+
+    // Outcome of one advance step (pure value; the IO that produced
+    // it lives in `_advance`).
+    type StepResult = box union {
+        eos    : (),
+        event  : (Array U8, Array SseFrame, SseEvent),
+        failed : String
+    };
+
+    // Translate a `Yaynu.Http.Parser::read_body_until` limit-exceeded
+    // error into the wording required by spec `sse-event-source`
+    // (§"max_event_size を超えるフレームはエラー"). Other error
+    // messages pass through verbatim.
+    _tag_size_error : String -> String;
+    _tag_size_error = |msg| (
+        if msg.find("body read: until: limit exceeded", 0).is_some {
+            "event size limit exceeded: " + msg
+        } else {
+            msg
+        }
+    );
+
+    // Pure extraction: if `buffered` has a frame whose parse yields an
+    // event, return `(remaining_buffered, event)`. Skip frames that
+    // parse to `None` (comment-only, or no `data:` line).
+    _take_from_buffered : Array SseFrame -> Option (Array SseFrame, SseEvent);
+    _take_from_buffered = |buffered| (
+        loop(buffered, |buf|
+            let n = buf.get_size;
+            if n == 0 { break $ Option::none() };
+            let first = buf.@(0);
+            let rest = Array::from_map(n - 1, |i| buf.@(i + 1));
+            match Yaynu.Ssec.Parser::Parser::_frame_to_event(first) {
+                some(ev) => break $ Option::some((rest, ev)),
+                none()   => continue $ rest
+            }
+        )
+    );
+
+    // Drive one iterator advance: drain buffered frames first, fall
+    // back to `step` reads, split into frames, re-try. Implemented
+    // with `loop_m` so a run of comment-only frames cannot blow the
+    // call stack.
+    _advance : I64 -> ReadStep -> Array U8 -> Array SseFrame -> IO StepResult;
+    _advance = |max_size, step, carry0, buffered0| (
+        loop_m((carry0, buffered0), |(carry, buffered)|
+            match _take_from_buffered(buffered) {
+                some((new_buf, ev)) =>
+                    break_m $ StepResult::event((carry, new_buf, ev)),
+                none() => (
+                    let read_res = *(step(max_size).to_result);
+                    match read_res {
+                        err(msg) =>
+                            break_m $ StepResult::failed(_tag_size_error(msg)),
+                        ok(chunk) => (
+                            if chunk.get_size == 0 {
+                                break_m $ StepResult::eos()
+                            };
+                            let combined = carry.append(chunk);
+                            let (frames, new_carry) = Yaynu.Ssec.Parser::Parser::_split_frames(combined);
+                            continue_m $ (new_carry, frames)
+                        )
+                    }
+                )
+            }
+        )
+    );
+
+    // An iterator that always yields `None`. Used as the successor
+    // of an error-yielding step, so the error is observed exactly
+    // once (spec: "After yielding an err(msg) element, the iterator
+    // MUST terminate on the next advance").
+    _terminated_iter : DynIterator (IOFail SseEvent);
+    _terminated_iter = DynIterator { next : |_| Option::none() };
+
+    // Build the iterator from a read step and its initial state.
+    // Exposed internally so tests can wrap a fake `ReadStep` without
+    // constructing a real `Response` / `Yaynu.Http.Client::Client`.
+    _make_iter : I64 -> ReadStep -> Array U8 -> Array SseFrame -> DynIterator (IOFail SseEvent);
+    _make_iter = |max_size, step, carry, buffered| (
+        DynIterator { next : |_| (
+            let res : StepResult = IO::unsafe_perform(_advance(max_size, step, carry, buffered));
+            match res {
+                eos() => Option::none(),
+                event((new_carry, new_buf, ev)) => Option::some((
+                    _make_iter(max_size, step, new_carry, new_buf),
+                    pure $ ev
+                )),
+                failed(msg) => Option::some((
+                    _terminated_iter,
+                    (throw $ msg : IOFail SseEvent)
+                ))
+            }
+        ) }
+    );
+}
+
+// ===========================================================
+// Public API.
+// ===========================================================
+
+// The `EventSource` struct itself is defined in the `Yaynu.Ssec`
+// facade so that `import Yaynu.Ssec;` alone exposes the type and its
+// field accessors. This sub-module implements every method (`make`,
+// `with_*`, `connect`, `close`) that the facade re-exports.
+// Construction (`make` / `make_url`) is synchronous; the actual HTTP
+// send happens in `connect`. Errors from URL parsing are deferred so
+// that `make` never fails — consistent with spec `sse-event-source`
+// §"EventSource 型と構築関数".
+
+namespace EventSource {
+
+    _default_max_event_size : I64;
+    _default_max_event_size = 1048576;  // 1 MiB, per spec §"default"
+
+    // A throwaway `Url` used as a placeholder in the stored `Request`
+    // when the user-supplied URL string fails to parse. The stored
+    // `_url_result` is the authoritative source of truth — `connect`
+    // inspects it first and aborts with the original parse error
+    // before ever touching the `Request`. This lives behind `Url::parse`
+    // so we do not encode a specific URL scheme here.
+    _placeholder_url : Url;
+    _placeholder_url = match Url::parse("http://invalid.local/") {
+        ok(u)   => u,
+        err(_m) => undefined("Yaynu.Ssec.EventSource: placeholder URL did not parse")
+    };
+
+    // Construct the default request for an event-stream: GET, the
+    // three automatic headers (`Accept`, `Cache-Control`), and
+    // `with_no_read_timeout` so an idle stream does not time out on
+    // the client side.
+    _default_request : Url -> Yaynu.Http.Request::Request;
+    _default_request = |url| (
+        Request::make(Method::get(), url)
+            .with_header("Accept", "text/event-stream")
+            .with_header("Cache-Control", "no-cache")
+            .with_no_read_timeout
+    );
+
+    // Shared construction helper for `make` and `make_url`. Allocates
+    // the mutable state cell and a fresh `Yaynu.Http.Client::Client` via
+    // `unsafe_perform` — safe because both are pure boxed resources
+    // with well-defined finalizers (`Cell::_finalize` and the pool
+    // destructor inside `Client`).
+    _build : Result ErrMsg Url -> Yaynu.Http.Request::Request -> Yaynu.Ssec::EventSource;
+    _build = |url_result, req| (
+        let cell = IO::unsafe_perform(Cell::new(ESState { _resp : Option::none() }));
+        let client = IO::unsafe_perform(Client::make(()));
+        Yaynu.Ssec::EventSource {
+            client         : client,
+            request        : req,
+            max_event_size : _default_max_event_size,
+            _url_result    : url_result,
+            _state         : cell
+        }
+    );
+
+    // Build an `EventSource` from a URL string. Parsing errors are
+    // captured and surfaced on `connect`, not here — so calling code
+    // can always chain `with_header` / `with_max_event_size` /
+    // `with_client` without paying IO upfront.
+    make : String -> Yaynu.Ssec::EventSource;
+    make = |url_str| (
+        let url_res = Url::parse(url_str);
+        let url = match url_res {
+            ok(u)   => u,
+            err(_m) => _placeholder_url
+        };
+        _build(url_res, _default_request(url))
+    );
+
+    // Build an `EventSource` from an already-parsed `Url`. Identical
+    // to `make` except the URL is known-good.
+    make_url : Url -> Yaynu.Ssec::EventSource;
+    make_url = |url| _build(Result::ok(url), _default_request(url));
+
+    // Replace the underlying `Yaynu.Http.Client::Client`. Useful when the caller has
+    // a pre-configured client (TLS settings, default Authorization,
+    // connection reuse policy). Does not touch the state cell — the
+    // client is only consulted at `connect`.
+    with_client : Yaynu.Http.Client::Client -> Yaynu.Ssec::EventSource -> Yaynu.Ssec::EventSource;
+    with_client = |client, es| es.set_client(client);
+
+    // Append a header to the outgoing request. Delegates to httpc-fix
+    // `Request::with_header`, which is additive — repeated calls with
+    // the same name preserve all values rather than overwriting
+    // (matches spec `sse-event-source` §"カスタマイズ用ビルダー").
+    with_header : String -> String -> Yaynu.Ssec::EventSource -> Yaynu.Ssec::EventSource;
+    with_header = |name, value, es|
+        es.set_request(es.@request.with_header(name, value));
+
+    // Override the per-event byte cap. Values `<= 0` are rejected at
+    // `connect` time (not here) so chained builder calls remain pure.
+    with_max_event_size : I64 -> Yaynu.Ssec::EventSource -> Yaynu.Ssec::EventSource;
+    with_max_event_size = |n, es| es.set_max_event_size(n);
+
+    // Build the production read step: read one frame-sized chunk
+    // through `Response::read_body_until` using `"\n\n"` as the
+    // terminator (per design D2), threading the updated `Response`
+    // back into the cell so the next read observes the post-read
+    // framing state.
+    _production_step : Cell -> ReadStep;
+    _production_step = |cell| (|max_size| (
+        // Take the current response out of the cell. If it's `None`
+        // the source was never connected or was closed — treat that
+        // as clean EOF rather than an error, so consumers draining an
+        // iterator after `close` see a clean termination.
+        let resp_opt = *(Cell::modify(|st|
+            (st.set__resp(Option::none()), st.@_resp)
+        , cell)).lift;
+        let resp = *(match resp_opt {
+            none()  => throw $ "ssec: event source closed",
+            some(r) => pure $ r
+        });
+        let delim = "\n\n".get_bytes.pop_back;
+        let read_res = *(Yaynu.Http.Parser::read_body_until(delim, max_size, resp).to_result.lift);
+        match read_res {
+            err(msg) => throw $ msg,  // _tag_size_error runs in _advance
+            ok((bytes, new_resp)) => (
+                let _ = *(Cell::modify(|st|
+                    (st.set__resp(Option::some(new_resp)), ())
+                , cell)).lift;
+                pure $ bytes
+            )
+        }
+    ));
+
+    // Send the configured request and turn the successful response
+    // into a `DynIterator (IOFail SseEvent)`.
+    //
+    // `max_event_size <= 0` and deferred URL parse errors surface as
+    // the outer `IOFail` so callers distinguish setup failures from
+    // mid-stream failures. A successful send whose response is NOT a
+    // stream (`Response::is_stream == false`) is closed immediately
+    // and reported as an error — no state is stashed in the cell in
+    // that case.
+    connect : Yaynu.Ssec::EventSource -> IOFail (DynIterator (IOFail SseEvent));
+    connect = |es| (
+        if es.@max_event_size <= 0 {
+            throw $ "ssec: max_event_size must be positive (got "
+                + es.@max_event_size.to_string + ")"
+        };
+        let url = *(match es.@_url_result {
+            ok(u)   => pure $ u,
+            err(m)  => throw $ "ssec: invalid URL: " + m
+        });
+        // Rebuild the request with the freshly-resolved URL so that a
+        // request whose placeholder URL was used at `make` time is
+        // retargeted here. Preserve user-supplied headers by keeping
+        // them on the stored request; overwrite only `url`.
+        let req = es.@request.set_url(url);
+        let (resp, _client) = *es.@client.send(req);
+        if !resp.is_stream {
+            Response::close(resp).lift;;
+            throw $ "ssec: response is not a stream (expected text/event-stream)"
+        };
+        let _ = *(Cell::modify(|st|
+            (st.set__resp(Option::some(resp)), ())
+        , es.@_state)).lift;
+        let step = _production_step(es.@_state);
+        pure $ _make_iter(es.@max_event_size, step, [] : Array U8, [] : Array SseFrame)
+    );
+
+    // Close the underlying connection, if any. Idempotent — calling
+    // twice (or calling before `connect`, or after the iterator has
+    // terminated on its own) is a no-op rather than an error. After
+    // `close`, subsequent reads from the iterator observe a clean
+    // EOF-style termination via the production read step's `None`
+    // check.
+    close : Yaynu.Ssec::EventSource -> IO ();
+    close = |es| (
+        let resp_opt = *Cell::modify(|st|
+            (st.set__resp(Option::none()), st.@_resp)
+        , es.@_state);
+        match resp_opt {
+            none()  => pure $ (),
+            some(r) => Response::close(r)
+        }
+    );
+}
